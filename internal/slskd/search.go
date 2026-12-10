@@ -3,6 +3,7 @@ package slskd
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 )
@@ -33,8 +34,9 @@ func (c *Client) RunSearch(ctx context.Context, query string, opts SearchOptions
 	deadline := time.Now().Add(time.Duration(opts.TimeoutMS) * time.Millisecond)
 	graceUntil := deadline.Add(opts.Grace)
 
+	var st *SearchState
 	for {
-		st, err := c.GetSearchState(ctx, id)
+		st, err = c.GetSearchState(ctx, id)
 		if err != nil {
 			return nil, fmt.Errorf("poll search %q: %w", query, err)
 		}
@@ -52,6 +54,14 @@ func (c *Client) RunSearch(ctx context.Context, query string, opts SearchOptions
 	if err != nil {
 		return nil, fmt.Errorf("fetch responses %q: %w", query, err)
 	}
+	// One line per rung, so a "No candidates" result can be traced to what
+	// slskd reported (state/count) versus what dig actually received.
+	files := 0
+	for _, r := range rs {
+		files += len(r.Files)
+	}
+	log.Printf("search %q: slskd state=%q responses=%d files=%d; received users=%d files=%d",
+		query, st.State, st.ResponseCount, st.FileCount, len(rs), files)
 	// slskd finalizes searches asynchronously; an immediate DELETE races with
 	// finalization and logs DbUpdateConcurrencyException server-side. Delay
 	// the cleanup and ignore failures — stale searches are pruned by slskd's
@@ -94,7 +104,8 @@ func SanitizeQuery(q string) string {
 }
 
 // WildcardArtist replaces the first letter (and a trailing apostrophe) of each
-// word with '*' — the DMCA-blocked-artist workaround. Words shorter than 3
+// word with '*' — the excluded-phrase (DMCA) workaround, used for artist names
+// and album titles alike. Words shorter than 3
 // chars are left alone to avoid overly broad matches.
 func WildcardArtist(artist string) string {
 	words := strings.Fields(artist)
@@ -127,18 +138,23 @@ func wildcardWord(w string) string {
 	return b.String()
 }
 
-// BuildAlbumQueryLadder returns the 6-rung query ladder for an album: exact
-// and wildcarded variants, most-specific first.
+// BuildAlbumQueryLadder returns the query ladder for an album: exact and
+// wildcarded variants, most-specific first.
 //
-// Rungs are joined with plain spaces: Soulseek/slskd treats a '-' token as an
-// EXCLUSION, so a "artist - album" style query matches nothing (every file
-// that matches "artist" is excluded by "- album"). SanitizeQuery strips
-// space-surrounded hyphens from the inputs; joining with spaces keeps the
-// composed query free of them too.
+// Rungs are joined with plain spaces so the composed query never carries a
+// "-" token (Soulseek treats "-word" as an exclusion).
+//
+// The Soulseek server publishes a list of excluded search phrases (DMCA
+// takedowns), and peers silently drop any search containing one. That hits
+// album titles as well as artist names: "Memento Mori" (a Depeche Mode title)
+// gets 0 responses even for Flyleaf's album of the same name, while
+// "Flyleaf *emento *ori" finds it. So the ladder wildcards the album title
+// too, before falling back to artist-only rungs.
 func BuildAlbumQueryLadder(artist, album string, year int) []string {
 	a := SanitizeQuery(artist)
 	al := SanitizeQuery(album)
 	wc := WildcardArtist(a)
+	wcAl := WildcardArtist(al)
 
 	var rungs []string
 	if year > 0 {
@@ -150,6 +166,8 @@ func BuildAlbumQueryLadder(artist, album string, year int) []string {
 	rungs = append(rungs,
 		fmt.Sprintf("%s %s", a, al),
 		fmt.Sprintf("%s %s", wc, al),
+		fmt.Sprintf("%s %s", a, wcAl),
+		fmt.Sprintf("%s %s", wc, wcAl),
 		a,
 		wc,
 	)

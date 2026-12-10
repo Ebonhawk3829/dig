@@ -5,10 +5,10 @@ import (
 	"testing"
 )
 
-// Soulseek/slskd treats a '-' token as an exclusion, so any query containing a
-// space-surrounded hyphen matches nothing. Regression test for the album
-// ladder building "artist - album" style queries.
-func TestBuildAlbumQueryLadderHasNoHyphenTokens(t *testing.T) {
+// The composed ladder must never carry a bare "-" token, and must include
+// album-wildcarded rungs: "Memento Mori" is on Soulseek's excluded-phrase
+// list, so only "Flyleaf *emento *ori" finds Flyleaf's album.
+func TestBuildAlbumQueryLadder(t *testing.T) {
 	ladder := BuildAlbumQueryLadder("Flyleaf", "Memento Mori", 2009)
 	if len(ladder) == 0 {
 		t.Fatal("empty ladder")
@@ -18,6 +18,8 @@ func TestBuildAlbumQueryLadderHasNoHyphenTokens(t *testing.T) {
 		"*lyleaf Memento Mori 2009",
 		"Flyleaf Memento Mori",
 		"*lyleaf Memento Mori",
+		"Flyleaf *emento *ori",
+		"*lyleaf *emento *ori",
 		"Flyleaf",
 		"*lyleaf",
 	}
@@ -45,7 +47,17 @@ func TestBuildAlbumQueryLadderSanitisesInputs(t *testing.T) {
 			t.Errorf("rung %d = %q: hyphen/paren survived sanitising", i, q)
 		}
 	}
-	if got, want := ladder[len(ladder)-4], "Nada Surf Let Go Deluxe"; got != want {
+	if got, want := ladder[0], "Nada Surf Let Go Deluxe"; got != want {
 		t.Errorf("exact rung = %q, want %q", got, want)
+	}
+}
+
+func TestBuildAlbumQueryLadderShortAlbumWordsDedupe(t *testing.T) {
+	// Words under 3 chars aren't wildcarded, so an all-short title yields no
+	// distinct album-wildcard rungs; dedupe must drop the repeats.
+	got := BuildAlbumQueryLadder("Weezer", "Ok", 0)
+	want := []string{"Weezer Ok", "*eezer Ok", "Weezer", "*eezer"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("ladder = %q, want %q", got, want)
 	}
 }

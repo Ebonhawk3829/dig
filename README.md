@@ -162,8 +162,8 @@ an album to see its tracklist, cover art, and available editions.
 ### 3. Dig
 
 Hit **Find on Soulseek** on an album page. dig searches Soulseek using a ladder
-of queries (most specific first, with wildcarded fallbacks for artists whose
-names get blocked), groups the results into candidate folders, and scores each
+of queries (most specific first, with wildcarded fallbacks for artist names and
+album titles that Soulseek blocks), groups the results into candidate folders, and scores each
 one:
 
 - **accept**: good match, complete, healthy peer
