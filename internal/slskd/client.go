@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -83,13 +84,13 @@ type SearchRequest struct {
 }
 
 type SearchState struct {
-	ID          string `json:"id"`
-	SearchText  string `json:"searchText"`
-	State       string `json:"state"`
-	IsComplete  bool   `json:"isComplete"`
-	ResponseCount int  `json:"responseCount"`
-	FileCount   int    `json:"fileCount"`
-	LockedFileCount int `json:"lockedFileCount"`
+	ID              string `json:"id"`
+	SearchText      string `json:"searchText"`
+	State           string `json:"state"`
+	IsComplete      bool   `json:"isComplete"`
+	ResponseCount   int    `json:"responseCount"`
+	FileCount       int    `json:"fileCount"`
+	LockedFileCount int    `json:"lockedFileCount"`
 }
 
 // StartSearch begins a search and returns its ID. slskd <0.26 returns the
@@ -141,23 +142,23 @@ func (c *Client) GetSearchState(ctx context.Context, id string) (*SearchState, e
 
 // File is one file in a peer's search response.
 type File struct {
-	Filename   string  `json:"filename"`
-	Size       int64   `json:"size"`
-	BitRate    *int    `json:"bitRate"`
-	BitDepth   *int    `json:"bitDepth"`
-	SampleRate *int    `json:"sampleRate"`
+	Filename   string   `json:"filename"`
+	Size       int64    `json:"size"`
+	BitRate    *int     `json:"bitRate"`
+	BitDepth   *int     `json:"bitDepth"`
+	SampleRate *int     `json:"sampleRate"`
 	Length     *float64 `json:"length"`
-	Extension  string  `json:"extension"`
+	Extension  string   `json:"extension"`
 }
 
 // UserResponse is one peer's response to a search.
 type UserResponse struct {
-	Username         string `json:"username"`
-	HasFreeUploadSlot bool  `json:"hasFreeUploadSlot"`
-	UploadSpeed      int64  `json:"uploadSpeed"`
-	QueueLength      int    `json:"queueLength"`
-	Files            []File `json:"files"`
-	LockedFiles      []File `json:"lockedFiles"`
+	Username          string `json:"username"`
+	HasFreeUploadSlot bool   `json:"hasFreeUploadSlot"`
+	UploadSpeed       int64  `json:"uploadSpeed"`
+	QueueLength       int    `json:"queueLength"`
+	Files             []File `json:"files"`
+	LockedFiles       []File `json:"lockedFiles"`
 }
 
 // GetSearchResponses fetches all peer responses for a search.
@@ -182,8 +183,8 @@ type EnqueueRequest struct {
 type EnqueueResponse struct {
 	// slskd <0.26: {"Enqueued": ["file", ...], "Failed": [...]}
 	// slskd 0.26+: {"batch": {...}, "failures": [{"filename":..., "message":...}]}
-	Enqueued []string `json:"enqueued"`
-	Failed   []string `json:"failed"`
+	Enqueued []string       `json:"enqueued"`
+	Failed   []string       `json:"failed"`
 	Batch    map[string]any `json:"batch,omitempty"`
 	Failures []struct {
 		Filename string `json:"filename"`
@@ -191,10 +192,54 @@ type EnqueueResponse struct {
 	} `json:"failures,omitempty"`
 }
 
-// Enqueue requests one or more files from a peer. Tolerates both slskd
-// response shapes (0.25 string lists / 0.26 batch object) by decoding into a
-// raw envelope; success = 2xx with no failures.
+// enqueueRetryBackoff is the delay before each enqueue attempt (first entry 0
+// = attempt immediately). A package var so tests can shorten it.
+var enqueueRetryBackoff = []time.Duration{0, 3 * time.Second, 10 * time.Second}
+
+// Enqueue requests one or more files from a peer, retrying transient
+// failures. slskd resolves the peer's endpoint inside the enqueue call, and
+// that server-side lookup intermittently times out while the Soulseek server
+// link is congested (HTTP 500 "The wait timed out after 5000 milliseconds"),
+// aborting the whole batch before anything is queued. Retrying a few seconds
+// later succeeds once the link recovers. Files already enqueued by a partially
+// successful attempt are reported as enqueued rather than failed.
+//
+// Tolerates both slskd response shapes (0.25 string lists / 0.26 batch
+// object) by decoding into a raw envelope; success = 2xx with no failures.
 func (c *Client) Enqueue(ctx context.Context, username string, files []EnqueueRequest) (*EnqueueResponse, error) {
+	backoff := enqueueRetryBackoff
+	var lastErr error
+	for i, wait := range backoff {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		out, err := c.enqueueOnce(ctx, username, files)
+		if err == nil {
+			return out, nil
+		}
+		if !isTransientEnqueueError(err) {
+			return nil, err
+		}
+		lastErr = err
+		log.Printf("slskd: enqueue for %s failed (attempt %d/%d): %v", username, i+1, len(backoff), err)
+	}
+	return nil, fmt.Errorf("enqueue for %s: %w (after %d attempts)", username, lastErr, len(backoff))
+}
+
+// isTransientEnqueueError reports whether an enqueue failure is worth
+// retrying: network errors and 5xx responses. 4xx means the request itself is
+// bad (unknown user, rejected filename, auth) and retrying won't help.
+func isTransientEnqueueError(err error) bool {
+	apiErr, ok := err.(*APIError)
+	if !ok {
+		return true // transport-level error (timeout, reset, DNS)
+	}
+	return apiErr.Status >= 500
+}
+
+func (c *Client) enqueueOnce(ctx context.Context, username string, files []EnqueueRequest) (*EnqueueResponse, error) {
 	var raw struct {
 		Enqueued []any `json:"enqueued"`
 		Failed   []any `json:"failed"`
@@ -210,6 +255,12 @@ func (c *Client) Enqueue(ctx context.Context, username string, files []EnqueueRe
 	}
 	out := &EnqueueResponse{}
 	for _, f := range raw.Failures {
+		if strings.Contains(strings.ToLower(f.Message), "already") {
+			// A previous attempt queued this file; count it as enqueued so a
+			// retry after a partial success doesn't report spurious failures.
+			out.Enqueued = append(out.Enqueued, f.Filename)
+			continue
+		}
 		out.Failed = append(out.Failed, f.Filename+": "+f.Message)
 	}
 	for _, e := range raw.Enqueued {
@@ -220,6 +271,10 @@ func (c *Client) Enqueue(ctx context.Context, username string, files []EnqueueRe
 	if raw.Batch == nil && raw.Failures == nil {
 		for _, f := range raw.Failed {
 			if s, ok := f.(string); ok {
+				if strings.Contains(strings.ToLower(s), "already") {
+					out.Enqueued = append(out.Enqueued, s)
+					continue
+				}
 				out.Failed = append(out.Failed, s)
 			}
 		}
@@ -249,16 +304,16 @@ func (t *FlexTime) UnmarshalJSON(b []byte) error {
 
 // Transfer is one file transfer record (one per retry attempt).
 type Transfer struct {
-	ID               string     `json:"id"`
-	Filename         string     `json:"filename"`
-	Size             int64      `json:"size"`
-	BytesTransferred int64      `json:"bytesTransferred"`
-	PercentComplete  float64    `json:"percentComplete"`
-	AverageSpeed     float64    `json:"averageSpeed"`
-	State            string     `json:"state"` // comma-joined flags, e.g. "Completed, Succeeded"
-	PlaceInQueue     *int       `json:"placeInQueue"`
-	RequestedAt      *FlexTime  `json:"requestedAt"`
-	StartedAt        *FlexTime  `json:"startedAt"`
+	ID               string    `json:"id"`
+	Filename         string    `json:"filename"`
+	Size             int64     `json:"size"`
+	BytesTransferred int64     `json:"bytesTransferred"`
+	PercentComplete  float64   `json:"percentComplete"`
+	AverageSpeed     float64   `json:"averageSpeed"`
+	State            string    `json:"state"` // comma-joined flags, e.g. "Completed, Succeeded"
+	PlaceInQueue     *int      `json:"placeInQueue"`
+	RequestedAt      *FlexTime `json:"requestedAt"`
+	StartedAt        *FlexTime `json:"startedAt"`
 }
 
 // GetDownloads returns transfers grouped per user. Handles both slskd API
