@@ -16,8 +16,19 @@ type SearchOptions struct {
 	Progress  func(rung int, total int, query string) // optional progress callback
 }
 
-// RunSearch executes one query: start, poll until complete (+grace), fetch
-// responses, then delete the search to keep slskd tidy.
+// stopWait bounds how long RunSearch waits for slskd to finalise a search it
+// has asked to stop. Package var so tests can shorten it.
+var stopWait = 5 * time.Second
+
+// RunSearch executes one query: start, poll until complete (+grace), stop it
+// if it's still running, fetch responses, then delete the search to keep
+// slskd tidy.
+//
+// slskd's searchTimeout is an idle timeout (time since the last response), so
+// a popular query keeps running well past it. slskd only serves a search's
+// responses once it has completed, so fetching while it is still InProgress
+// returns nothing. An overrunning search is therefore stopped (PUT), which
+// completes it as "Completed, Cancelled" with its responses intact.
 func (c *Client) RunSearch(ctx context.Context, query string, opts SearchOptions) ([]UserResponse, error) {
 	if opts.PollEvery == 0 {
 		opts.PollEvery = 500 * time.Millisecond
@@ -50,9 +61,45 @@ func (c *Client) RunSearch(ctx context.Context, query string, opts SearchOptions
 		}
 	}
 
-	rs, err := c.GetSearchResponses(ctx, id)
-	if err != nil {
-		return nil, fmt.Errorf("fetch responses %q: %w", query, err)
+	if !st.IsComplete {
+		if err := c.StopSearch(ctx, id); err != nil {
+			log.Printf("search %q: stop: %v", query, err)
+		}
+		stopUntil := time.Now().Add(stopWait)
+		for {
+			st, err = c.GetSearchState(ctx, id)
+			if err != nil {
+				return nil, fmt.Errorf("poll stopped search %q: %w", query, err)
+			}
+			if st.IsComplete || time.Now().After(stopUntil) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(opts.PollEvery):
+			}
+		}
+	}
+
+	// slskd flips isComplete before it has persisted the responses, so a
+	// fetch right at completion can come back empty even though the state
+	// reports responses. Retry briefly until they show up.
+	var rs []UserResponse
+	fetchUntil := time.Now().Add(stopWait)
+	for {
+		rs, err = c.GetSearchResponses(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("fetch responses %q: %w", query, err)
+		}
+		if len(rs) > 0 || st.ResponseCount == 0 || time.Now().After(fetchUntil) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(opts.PollEvery):
+		}
 	}
 	// One line per rung, so a "No candidates" result can be traced to what
 	// slskd reported (state/count) versus what dig actually received.

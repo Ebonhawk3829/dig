@@ -169,6 +169,12 @@ func (c *Client) GetSearchResponses(ctx context.Context, id string) ([]UserRespo
 }
 
 // DeleteSearch removes a completed search from slskd.
+// StopSearch asks slskd to stop a running search. slskd completes it as
+// "Completed, Cancelled" and keeps the responses gathered so far.
+func (c *Client) StopSearch(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodPut, "/api/v0/searches/"+url.PathEscape(id), nil, nil)
+}
+
 func (c *Client) DeleteSearch(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/api/v0/searches/"+url.PathEscape(id), nil, nil)
 }
