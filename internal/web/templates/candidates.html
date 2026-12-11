@@ -3,6 +3,9 @@
 <head>
   <title>dig — candidates</title>
   {{template "head"}}
+  {{/* A fresh search streams the "Digging…" loading page first, then this
+       page after it in the same response; hide the loading block. */}}
+  <style>.loading { display: none; }</style>
 </head>
 <body>
 <main>
@@ -14,7 +17,7 @@
 
   {{if .Cached}}
     <div class="note">Showing saved results from your earlier search ({{.SavedAt}}).
-      <a href="/candidates?artist={{urlquery .Artist}}&amp;album={{urlquery .Album}}">Re-search</a>
+      <a href="/candidates?artist={{urlquery .Artist}}&amp;album={{urlquery .Album}}{{if .ExpectedTrack}}&amp;tracks={{.ExpectedTrack}}{{end}}">Re-search</a>
       for a fresh list.</div>
   {{end}}
 
@@ -35,6 +38,7 @@
               <input type="hidden" name="dir" value="{{.ParentDir}}">
               <input type="hidden" name="artist" value="{{$.Artist}}">
               <input type="hidden" name="album" value="{{$.Album}}">
+              <input type="hidden" name="tracks" value="{{$.ExpectedTrack}}">
               <button type="submit">Download This</button>
             </form>
           {{else}}

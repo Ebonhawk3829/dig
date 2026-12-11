@@ -708,7 +708,8 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	// Remember the search this came from so a later cancel can re-open its
 	// candidate list instead of re-searching.
-	s.saveDownloadContext(username, dir, artist, album)
+	tracks, _ := strconv.Atoi(r.FormValue("tracks"))
+	s.saveDownloadContext(username, dir, artist, album, tracks)
 	http.Redirect(w, r, "/transfers", http.StatusSeeOther)
 }
 
@@ -947,7 +948,7 @@ func (s *Server) handleTransferRetry(w http.ResponseWriter, r *http.Request) {
 	}
 	// Remember the search this came from so a later cancel can re-open its
 	// candidate list instead of re-searching.
-	s.saveDownloadContext(username, dir, artist, album)
+	s.saveDownloadContext(username, dir, artist, album, 0)
 	http.Redirect(w, r, "/transfers", http.StatusSeeOther)
 }
 
@@ -1014,8 +1015,9 @@ func (s *Server) handleTransferCancel(w http.ResponseWriter, r *http.Request) {
 	// Prefer the context recorded at enqueue time (its artist/album are the
 	// real search terms); the form's path-derived values are only a fallback.
 	cached := false
+	tracks := 0
 	if c, ok := s.loadDownloadContext(username, dir); ok {
-		artist, album = c.Artist, c.Album
+		artist, album, tracks = c.Artist, c.Album, c.Tracks
 		cached = true
 	}
 
@@ -1031,6 +1033,11 @@ func (s *Server) handleTransferCancel(w http.ResponseWriter, r *http.Request) {
 	// serves the saved list, else the page falls back to a live search.
 	if artist != "" && album != "" {
 		target := "/candidates?artist=" + url.QueryEscape(artist) + "&album=" + url.QueryEscape(album)
+		// Carry the track count so a cache miss's live search scores
+		// completeness without depending on a fresh MusicBrainz lookup.
+		if tracks > 0 {
+			target += "&tracks=" + strconv.Itoa(tracks)
+		}
 		if cached {
 			target += "&from=cache"
 		}

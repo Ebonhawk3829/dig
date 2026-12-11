@@ -29,6 +29,7 @@ type cachedCandidates struct {
 type downloadContext struct {
 	Artist string
 	Album  string
+	Tracks int // expected track count of that search; 0 = unknown
 }
 
 // normKeyPart folds a query term to a stable cache-key component.
@@ -73,11 +74,18 @@ func (s *Server) loadCandidates(artist, album string) (cachedCandidates, bool) {
 	return c, ok
 }
 
-func (s *Server) saveDownloadContext(username, dir, artist, album string) {
+func (s *Server) saveDownloadContext(username, dir, artist, album string, tracks int) {
 	if s.cache == nil || artist == "" || album == "" {
 		return
 	}
-	if err := s.cache.Set(downloadContextKey(username, dir), downloadContext{Artist: artist, Album: album}, candidateCacheTTL); err != nil {
+	// A retry doesn't know the track count; keep the one recorded at the
+	// original download.
+	if tracks <= 0 {
+		if prev, ok := s.loadDownloadContext(username, dir); ok {
+			tracks = prev.Tracks
+		}
+	}
+	if err := s.cache.Set(downloadContextKey(username, dir), downloadContext{Artist: artist, Album: album, Tracks: tracks}, candidateCacheTTL); err != nil {
 		log.Printf("cache download context %s/%s: %v", username, dir, err)
 	}
 }

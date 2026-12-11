@@ -84,6 +84,15 @@ func ScoreCandidates(cands []Candidate, artist, album string, expectedTracks int
 			w.Dirname*dirnameMatch +
 			w.Format*formatBonus +
 			w.Source*sourceBonus
+		// Unknown track count (no MusicBrainz data): completeness can't be
+		// judged, so leave it out and rescale the remaining weights instead
+		// of scoring it as 0, which capped every candidate below the reject
+		// threshold.
+		if expectedTracks <= 0 {
+			if rest := w.Dirname + w.Format + w.Source; rest > 0 {
+				s.Score = (w.Dirname*dirnameMatch + w.Format*formatBonus + w.Source*sourceBonus) / rest
+			}
+		}
 
 		// Artist-in-path gate for auto-accept: green requires the artist name
 		// in the remote folder path (title tokens alone have matched

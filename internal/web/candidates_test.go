@@ -53,11 +53,17 @@ func TestCandidateCacheRoundTripAndNormalisation(t *testing.T) {
 
 func TestDownloadContextRoundTrip(t *testing.T) {
 	s := &Server{cache: testCache(t)}
-	s.saveDownloadContext("peer", `Music\Toto\Toto IV`, "Toto", "Toto IV")
+	s.saveDownloadContext("peer", `Music\Toto\Toto IV`, "Toto", "Toto IV", 10)
 
 	got, ok := s.loadDownloadContext("peer", `Music\Toto\Toto IV`)
-	if !ok || got.Artist != "Toto" || got.Album != "Toto IV" {
+	if !ok || got.Artist != "Toto" || got.Album != "Toto IV" || got.Tracks != 10 {
 		t.Fatalf("context round-trip: ok=%v got=%+v", ok, got)
+	}
+
+	// A retry re-saves without a track count; the original one must survive.
+	s.saveDownloadContext("peer", `Music\Toto\Toto IV`, "Toto", "Toto IV", 0)
+	if got, _ := s.loadDownloadContext("peer", `Music\Toto\Toto IV`); got.Tracks != 10 {
+		t.Fatalf("retry dropped the track count: %+v", got)
 	}
 
 	s.forgetDownloadContext("peer", `Music\Toto\Toto IV`)
@@ -102,7 +108,7 @@ func TestCandidatesTemplateRendersCachedBanner(t *testing.T) {
 	}
 	var b strings.Builder
 	err = tmpl.ExecuteTemplate(&b, "candidates.html", candidatesData{
-		Artist: "Toto", Album: "Toto IV", Cached: true, SavedAt: "09:41",
+		Artist: "Toto", Album: "Toto IV", Cached: true, SavedAt: "09:41", ExpectedTrack: 10,
 		Candidates: []slskd.Scored{{
 			Candidate:   slskd.Candidate{Username: "peer", ParentDir: `Music\Toto\Toto IV`},
 			Band:        "accept",
@@ -119,6 +125,16 @@ func TestCandidatesTemplateRendersCachedBanner(t *testing.T) {
 	}
 	if !strings.Contains(out, "artist=Toto") || !strings.Contains(out, "album=Toto") {
 		t.Fatalf("re-search link missing artist/album:\n%s", out)
+	}
+	if !strings.Contains(out, "&amp;tracks=10\">Re-search") {
+		t.Fatalf("re-search link should carry the track count:\n%s", out)
+	}
+	if !strings.Contains(out, `name="tracks" value="10"`) {
+		t.Fatalf("download form should carry the track count:\n%s", out)
+	}
+	// Results stream in after the "Digging…" loading page; it must be hidden.
+	if !strings.Contains(out, ".loading { display: none; }") {
+		t.Fatalf("candidates page should hide the loading block:\n%s", out)
 	}
 }
 
@@ -153,7 +169,7 @@ func TestHandleTransferCancelRedirectsToCachedCandidates(t *testing.T) {
 	defer slskdSrv.Close()
 
 	s := &Server{client: slskd.New(slskdSrv.URL, "key"), cache: cache}
-	s.saveDownloadContext("peer", dir, "Toto", "Toto IV")
+	s.saveDownloadContext("peer", dir, "Toto", "Toto IV", 10)
 
 	form := url.Values{"username": {"peer"}, "dir": {dir}, "artist": {"ignored"}, "album": {"ignored"}}
 	req := httptest.NewRequest(http.MethodPost, "/transfers/cancel", strings.NewReader(form.Encode()))
@@ -167,6 +183,10 @@ func TestHandleTransferCancelRedirectsToCachedCandidates(t *testing.T) {
 	loc := rec.Header().Get("Location")
 	if !strings.Contains(loc, "/candidates?") || !strings.Contains(loc, "from=cache") {
 		t.Fatalf("expected redirect to cached candidates, got %q", loc)
+	}
+	// The track count rides along so a cache miss still scores completeness.
+	if !strings.Contains(loc, "tracks=10") {
+		t.Fatalf("redirect should carry the recorded track count, got %q", loc)
 	}
 	// The recorded context (not the form) supplies the real search terms.
 	if !strings.Contains(loc, "artist=Toto") || !strings.Contains(loc, "album=Toto+IV") {
