@@ -2,6 +2,7 @@ package slskd
 
 import (
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -12,6 +13,7 @@ type Candidate struct {
 	Username     string
 	ParentDir    string // remote album directory (disc-level dirs collapsed)
 	Files        []File
+	Extras       []File // cover art, cue sheets, logs: downloaded, never scored
 	HasFreeSlot  bool
 	UploadSpeed  int64
 	QueueLength  int
@@ -36,15 +38,16 @@ var LosslessExts = map[string]bool{
 func GroupResponses(responses []UserResponse) []Candidate {
 	type key struct{ user, dir string }
 	groups := make(map[key]*Candidate)
+	extras := make(map[key][]File)
 
 	for _, r := range responses {
 		for _, f := range r.Files {
-			ext := ExtensionFromFilename(f.Filename)
-			if !AudioExts[ext] {
-				continue
-			}
 			dir := AlbumDir(f.Filename)
 			k := key{r.Username, dir}
+			if !AudioExts[ExtensionFromFilename(f.Filename)] {
+				extras[k] = append(extras[k], f)
+				continue
+			}
 			c, ok := groups[k]
 			if !ok {
 				c = &Candidate{
@@ -61,7 +64,8 @@ func GroupResponses(responses []UserResponse) []Candidate {
 	}
 
 	out := make([]Candidate, 0, len(groups))
-	for _, c := range groups {
+	for k, c := range groups {
+		c.Extras = extras[k]
 		out = append(out, *c)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -108,20 +112,11 @@ func AlbumDir(filename string) string {
 	return strings.Join(parts, "\\")
 }
 
+// discDir matches a whole folder name that only says which disc it is, so
+// "CD1" and "Disc 2" are joined to their album but Disco and Discovery stay
+// albums of their own.
+var discDir = regexp.MustCompile(`^(?:disc|disk|cd)(?:[\s._#-]*\d{1,2}(?:\s*of\s*\d{1,2})?|[\s._-]+(?:[a-d]|[ivx]+|one|two|three|four|five|six|seven|eight|nine|ten))?$`)
+
 func isDiscDir(name string) bool {
-	name = strings.TrimSpace(name)
-	for _, prefix := range []string{"disc", "cd", "disk"} {
-		if strings.HasPrefix(name, prefix) {
-			rest := strings.TrimPrefix(name, prefix)
-			rest = strings.TrimSpace(rest)
-			if rest == "" {
-				return true
-			}
-			// "disc 1", "cd1", "disc one" handled loosely: digit or single word
-			if len(rest) <= 4 {
-				return true
-			}
-		}
-	}
-	return false
+	return discDir.MatchString(strings.ToLower(strings.TrimSpace(name)))
 }

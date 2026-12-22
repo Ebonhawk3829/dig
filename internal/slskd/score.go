@@ -2,6 +2,7 @@ package slskd
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -37,6 +38,7 @@ func ScoreCandidates(cands []Candidate, artist, album string, expectedTracks int
 	artistFold := strings.ToLower(SanitizeQuery(artist))
 	albumFold := strings.ToLower(SanitizeQuery(album))
 	target := artistFold + " " + albumFold
+	wantLive := isLiveRecording(artist) || isLiveRecording(album)
 
 	out := make([]Scored, 0, len(cands))
 	for _, c := range cands {
@@ -46,7 +48,11 @@ func ScoreCandidates(cands []Candidate, artist, album string, expectedTracks int
 
 		// Hard reject: wrong-edition markers (gated on studio request — the
 		// caller only passes markers when the request is a studio album).
-		if reason := wrongEditionMarker(dirFold); reason != "" {
+		reason := wrongEditionMarker(dirFold)
+		if !wantLive && isLiveRecording(c.ParentDir) {
+			reason = "wrong-edition marker: live"
+		}
+		if reason != "" {
 			s.Band = "reject"
 			s.RejectReason = reason
 			out = append(out, s)
@@ -118,7 +124,7 @@ func ScoreCandidates(cands []Candidate, artist, album string, expectedTracks int
 // different-product marker, else "".
 func wrongEditionMarker(dirLower string) string {
 	markers := []string{
-		"live", "bootleg", "box set", "boxset", "box-set", "discography",
+		"bootleg", "box set", "boxset", "box-set", "discography",
 		"compilation", "greatest hits", "greatesthits", "karaoke", "tribute",
 		"instrumental",
 	}
@@ -129,6 +135,26 @@ func wrongEditionMarker(dirLower string) string {
 		}
 	}
 	return ""
+}
+
+// liveRecording matches the ways a folder says it is a concert recording. The
+// word alone is not enough: it is also a band, a collection folder and part of
+// studio titles such as "Live Through This".
+var liveRecording = regexp.MustCompile(strings.Join([]string{
+	`[(\[{](?:[^)\]}]*[^a-z)\]}])?live(?:[^a-z)\]}][^)\]}]*)?[)\]}]`, // (Live), [Live at Leeds]
+	`-live-`, // scene names
+	`\blive[ .-](?:(?:at|in|from|on|album|bootleg|concert|recording|sessions?|tour|version)\b|@)`, // Live at Leeds
+	`[^ .-][ .-]+live(?: (?:19|20)\d\d)?$`,                                                        // Toto IV Live, Toto - Live 1999
+}, "|"))
+
+func isLiveRecording(p string) bool {
+	p = strings.NewReplacer("/", `\`, "_", " ").Replace(strings.ToLower(p))
+	for _, folder := range strings.Split(p, `\`) {
+		if liveRecording.MatchString(strings.TrimSpace(folder)) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsWord(s, word string) bool {
