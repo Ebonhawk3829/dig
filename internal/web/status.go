@@ -40,7 +40,7 @@ func (s *Server) handleStatusAPI(w http.ResponseWriter, r *http.Request) {
 	}{Status: "ok", Now: time.Now().UTC()}
 
 	// slskd + download summary
-	downloadsData, err := s.client.GetDownloads(ctx)
+	downloadsData, err := s.now().client.GetDownloads(ctx)
 	if err != nil {
 		out.Slskd = "unreachable"
 		out.Status = "degraded"
@@ -74,8 +74,8 @@ func (s *Server) handleStatusAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// MusicBrainz
-	if s.mb != nil {
-		if err := s.mb.Ping(ctx); err != nil {
+	if s.now().mb != nil {
+		if err := s.now().mb.Ping(ctx); err != nil {
 			out.MusicBrainz = "busy"
 			if out.Status == "ok" {
 				out.Status = "degraded"

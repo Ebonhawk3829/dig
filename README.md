@@ -129,7 +129,9 @@ editing required. Open the app, go to Settings, fill in what you use, and hit
 | `DIG_MUSICBRAINZ_BASE_URL` | `https://musicbrainz.org/ws/2` | point at a mirror if the main instance blocks your host |
 | `DIG_DB_PATH` | `/data/dig.db` | SQLite database path |
 
-Settings entered in the UI override these values.
+Settings entered in the UI override these values. Clearing a field returns it to
+the value here, except the webhook, which is turned off, and the API key, which
+is kept.
 
 </details>
 
@@ -181,7 +183,8 @@ same folder twice, so you can't accidentally double-download.
 
 The **Transfers** page updates live: byte-accurate progress bars and transfer
 speeds, refreshing every 3 seconds. If a download fails, you get **Retry** and
-**Clear** buttons right on the card.
+**Clear** buttons right on the card. Retry asks the same peer again for just the
+files that failed.
 
 Changed your mind about a download? Hit **Cancel & choose another** on an
 in-progress card. dig cancels that directory in slskd, clears its own tracking,

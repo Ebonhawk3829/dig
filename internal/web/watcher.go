@@ -21,17 +21,18 @@ type dirState struct {
 	total     int
 }
 
+// watchInterval is a variable so tests can shorten it.
+var watchInterval = 5 * time.Second
+
 // WatchTransfers polls slskd's download queue in the background and sends a
 // notification when a directory reaches a terminal state (all files done).
-// It infers artist/album from the remote path. Runs until ctx is cancelled.
+// It infers artist/album from the remote path. Runs until ctx is cancelled,
+// even with notifications off, so turning them on takes effect at once.
 func (s *Server) WatchTransfers(ctx context.Context) {
-	if s.notify == nil {
-		return
-	}
 	states := make(map[string]*dirState) // key: username + "|" + albumDir
 	firstPoll := true                    // don't notify for transfers that finished before startup
 
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(watchInterval)
 	defer ticker.Stop()
 
 	for {
@@ -41,7 +42,7 @@ func (s *Server) WatchTransfers(ctx context.Context) {
 		case <-ticker.C:
 		}
 
-		downloads, err := s.client.GetDownloads(ctx)
+		downloads, err := s.now().client.GetDownloads(ctx)
 		if err != nil {
 			continue // slskd unreachable; retry next tick silently
 		}
@@ -64,13 +65,15 @@ func (s *Server) WatchTransfers(ctx context.Context) {
 				// are someone else's business; skip without touching
 				// per-directory state so a later adoption by dig starts
 				// clean rather than inheriting someone else's progress.
-				own, err := s.cache.IsOwn(user, slskd.AlbumDirFromRemote(dir))
-				if err != nil {
-					log.Printf("watch: ownership check %s: %v", key, err)
-					continue
-				}
-				if !own {
-					continue
+				if s.cache != nil {
+					own, err := s.cache.IsOwn(user, slskd.AlbumDirFromRemote(dir))
+					if err != nil {
+						log.Printf("watch: ownership check %s: %v", key, err)
+						continue
+					}
+					if !own {
+						continue
+					}
 				}
 
 				st := states[key]
@@ -81,6 +84,10 @@ func (s *Server) WatchTransfers(ctx context.Context) {
 
 				succ, fail, active, total := slskd.AggregateStatus(ts)
 				st.succeeded, st.failed, st.active, st.total = succ, fail, active, total
+
+				if active > 0 {
+					st.notified = false // a retry gets its own notification
+				}
 
 				// terminal: everything done, at least one file, not yet notified,
 				// and not already finished when dig started up
@@ -105,8 +112,10 @@ func (s *Server) WatchTransfers(ctx context.Context) {
 					default:
 						ev.State = "partial"
 					}
-					log.Printf("notify: %s %s — %s (%s)", ev.State, ev.Album, ev.Detail, user)
-					s.notify.Send(ev)
+					if sender := s.now().notify; sender != nil {
+						log.Printf("notify: %s %s — %s (%s)", ev.State, ev.Album, ev.Detail, user)
+						sender.Send(ev)
+					}
 				}
 			}
 		}
@@ -118,7 +127,7 @@ func (s *Server) WatchTransfers(ctx context.Context) {
 				// Drop the ownership mark too: the transfer left the queue
 				// (cleared or finished-and-hidden) and the mark must not
 				// accumulate forever.
-				if parts := strings.SplitN(k, "|", 2); len(parts) == 2 {
+				if parts := strings.SplitN(k, "|", 2); len(parts) == 2 && s.cache != nil {
 					_ = s.cache.ForgetOwn(parts[0], slskd.AlbumDirFromRemote(parts[1]))
 				}
 			}

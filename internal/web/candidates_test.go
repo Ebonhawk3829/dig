@@ -168,7 +168,8 @@ func TestHandleTransferCancelRedirectsToCachedCandidates(t *testing.T) {
 	}))
 	defer slskdSrv.Close()
 
-	s := &Server{client: slskd.New(slskdSrv.URL, "key"), cache: cache}
+	s := &Server{cache: cache}
+	s.live.Store(&clients{client: slskd.New(slskdSrv.URL, "key")})
 	s.saveDownloadContext("peer", dir, "Toto", "Toto IV", 10)
 
 	form := url.Values{"username": {"peer"}, "dir": {dir}, "artist": {"ignored"}, "album": {"ignored"}}

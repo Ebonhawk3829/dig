@@ -35,3 +35,19 @@ func newMBClient(cfg config.Config, cache *store.Cache) *mb.Client {
 func newNotifySender(cfg config.Config) *notify.Sender {
 	return notify.New(cfg.Notify.URL)
 }
+
+// clients is one consistent set of settings and the clients built from them.
+// It is never changed once in use: saving settings swaps in a new set, so a
+// request or the watcher always sees a complete one.
+type clients struct {
+	cfg    config.Config
+	client *slskd.Client
+	guard  *slskd.InFlightGuard
+	mb     *mb.Client
+	notify *notify.Sender // nil when notifications are off
+}
+
+func newClients(cfg config.Config, cache *store.Cache) *clients {
+	c := newSlskdClient(cfg)
+	return &clients{cfg: cfg, client: c, guard: newGuard(c), mb: newMBClient(cfg, cache), notify: newNotifySender(cfg)}
+}

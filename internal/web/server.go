@@ -12,34 +12,36 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Ebonhawk3829/dig/internal/config"
 	"github.com/Ebonhawk3829/dig/internal/mb"
-	"github.com/Ebonhawk3829/dig/internal/notify"
 	"github.com/Ebonhawk3829/dig/internal/slskd"
 	"github.com/Ebonhawk3829/dig/internal/store"
 )
 
 // Server holds the web server's dependencies.
 type Server struct {
-	cfg    config.Config
-	client *slskd.Client
-	guard  *slskd.InFlightGuard
-	mb     *mb.Client
+	base   config.Config // file and environment settings, before the UI's
+	live   atomic.Pointer[clients]
+	saving sync.Mutex // one settings save at a time
 	cache  *store.Cache
-	notify *notify.Sender
 	tmpl   *template.Template
 }
 
-// New creates the web server. mbClient, cache and notifier may be nil
-// (those features degrade gracefully; manual search still works).
-func New(cfg config.Config, client *slskd.Client, guard *slskd.InFlightGuard, mbClient *mb.Client, cache *store.Cache, notifier *notify.Sender) (*Server, error) {
+// now returns the settings and clients in use at this moment.
+func (s *Server) now() *clients { return s.live.Load() }
+
+// New creates the web server. cache may be nil: dig then works without saved
+// settings, ownership marks or remembered searches.
+func New(cfg config.Config, cache *store.Cache) (*Server, error) {
 	t, err := template.New("dig").Funcs(templateFuncs).ParseFS(templates, "templates/*.html")
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, client: client, guard: guard, mb: mbClient, cache: cache, notify: notifier, tmpl: t}
+	s := &Server{base: cfg, cache: cache, tmpl: t}
 	// Apply persisted UI overrides (Settings page) on top of env/YAML config.
 	// Without this, saved settings are lost on every container restart.
 	s.rebuildClients()
@@ -67,12 +69,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /settings/test", s.handleSettingsTest)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /api/status", s.handleStatusAPI)
-	return s.withAuth(mux)
+	// Refuse actions sent by other websites open in the user's browser.
+	return http.NewCrossOriginProtection().Handler(s.withAuth(mux))
 }
 
 // withAuth applies optional basic auth.
 func (s *Server) withAuth(next http.Handler) http.Handler {
-	u, p := s.cfg.Server.Auth.Username, s.cfg.Server.Auth.Password
+	u, p := s.base.Server.Auth.Username, s.base.Server.Auth.Password
 	if u == "" || p == "" {
 		return next
 	}
@@ -98,7 +101,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}{Status: "ok", Slskd: "unknown", MusicBrainz: "unknown"}
 
 	// slskd: any response (even an auth error) means reachable
-	if _, err := s.client.GetDownloads(ctx); err != nil {
+	if _, err := s.now().client.GetDownloads(ctx); err != nil {
 		health.Slskd = "unreachable: " + err.Error()
 		health.Status = "degraded"
 	} else {
@@ -106,8 +109,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// MusicBrainz: cheap ping
-	if s.mb != nil {
-		if err := s.mb.Ping(ctx); err != nil {
+	if s.now().mb != nil {
+		if err := s.now().mb.Ping(ctx); err != nil {
 			health.MusicBrainz = "unreachable: " + err.Error()
 		} else {
 			health.MusicBrainz = "ok"
@@ -189,7 +192,7 @@ func (s *Server) handleResults(w http.ResponseWriter, r *http.Request) {
 	}
 	data := resultsData{Query: q, Artist: artist, Album: album}
 
-	if s.mb == nil {
+	if s.now().mb == nil {
 		data.ManualHint = true
 		s.render(w, "results.html", data)
 		return
@@ -207,7 +210,7 @@ func (s *Server) handleResults(w http.ResponseWriter, r *http.Request) {
 		var artists []mb.ArtistHit
 		err := mb.WithRetry(ctx, func() error {
 			var e error
-			artists, e = s.mb.SearchArtists(ctx, artistTerm, 10)
+			artists, e = s.now().mb.SearchArtists(ctx, artistTerm, 10)
 			return e
 		})
 		if err != nil {
@@ -234,7 +237,7 @@ func (s *Server) handleResults(w http.ResponseWriter, r *http.Request) {
 		var rgs []mb.ReleaseGroup
 		err := mb.WithRetry(ctx, func() error {
 			var e error
-			rgs, e = s.mb.SearchReleaseGroups(ctx, albumTerm, albumArtist, 12)
+			rgs, e = s.now().mb.SearchReleaseGroups(ctx, albumTerm, albumArtist, 12)
 			return e
 		})
 		if err != nil {
@@ -285,7 +288,7 @@ type artistData struct {
 
 func (s *Server) handleArtist(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if s.mb == nil {
+	if s.now().mb == nil {
 		s.render(w, "error.html", map[string]string{"Error": mbUnavailableShort(errMBDisabled)})
 		return
 	}
@@ -295,7 +298,7 @@ func (s *Server) handleArtist(w http.ResponseWriter, r *http.Request) {
 	var rgs []mb.ReleaseGroup
 	err := mb.WithRetry(ctx, func() error {
 		var e error
-		rgs, e = s.mb.BrowseArtistReleaseGroups(ctx, id, 100, 0)
+		rgs, e = s.now().mb.BrowseArtistReleaseGroups(ctx, id, 100, 0)
 		return e
 	})
 	if err != nil {
@@ -355,14 +358,14 @@ type albumData struct {
 func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 	rgid := r.PathValue("id")
 	requestedEdition := strings.TrimSpace(r.URL.Query().Get("edition"))
-	if s.mb == nil {
+	if s.now().mb == nil {
 		s.render(w, "error.html", map[string]string{"Error": mbUnavailableShort(errMBDisabled)})
 		return
 	}
 	ctx, cancel := contextWithTimeout(r)
 	defer cancel()
 
-	rg, err := s.mb.GetReleaseGroup(ctx, rgid)
+	rg, err := s.now().mb.GetReleaseGroup(ctx, rgid)
 	if err != nil {
 		s.render(w, "error.html", map[string]string{"Error": mbUnavailableShort(err)})
 		return
@@ -437,7 +440,7 @@ func (s *Server) handleAlbum(w http.ResponseWriter, r *http.Request) {
 	var detail *mb.ReleaseDetail
 	err2 := mb.WithRetry(ctx, func() error {
 		var e error
-		detail, e = s.mb.GetRelease(ctx, data.ReleaseID)
+		detail, e = s.now().mb.GetRelease(ctx, data.ReleaseID)
 		return e
 	})
 	if err2 != nil {
@@ -577,7 +580,7 @@ func (s *Server) handleCandidates(w http.ResponseWriter, r *http.Request) {
 	// response (results or error) is streamed after the search completes.
 	flushLoading(w, artist, album)
 	opts := slskd.SearchOptions{
-		TimeoutMS: s.cfg.Slskd.SearchTimeoutMS,
+		TimeoutMS: s.now().cfg.Slskd.SearchTimeoutMS,
 		Grace:     5 * time.Second,
 	}
 
@@ -590,10 +593,10 @@ func (s *Server) handleCandidates(w http.ResponseWriter, r *http.Request) {
 			expectedTracks = n
 		}
 	}
-	if expectedTracks == 0 && s.mb != nil {
+	if expectedTracks == 0 && s.now().mb != nil {
 		mbCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		if rgs, err := s.mb.SearchReleaseGroups(mbCtx, album, artist, 5); err == nil && len(rgs) > 0 {
-			if rg, err := s.mb.GetReleaseGroup(mbCtx, rgs[0].ID); err == nil {
+		if rgs, err := s.now().mb.SearchReleaseGroups(mbCtx, album, artist, 5); err == nil && len(rgs) > 0 {
+			if rg, err := s.now().mb.GetReleaseGroup(mbCtx, rgs[0].ID); err == nil {
 				if _, rel := mb.SelectEdition(rg.Releases, 0); rel != nil {
 					for _, m := range rel.Media {
 						expectedTracks += m.TrackCount
@@ -611,7 +614,7 @@ func (s *Server) handleCandidates(w http.ResponseWriter, r *http.Request) {
 		if opts.Progress != nil {
 			opts.Progress(i+1, len(ladder), q)
 		}
-		rs, err := s.client.RunSearch(ctx, q, opts)
+		rs, err := s.now().client.RunSearch(ctx, q, opts)
 		if err != nil {
 			s.render(w, "candidates.html", candidatesData{
 				Artist: artist, Album: album, Error: err.Error(),
@@ -627,12 +630,12 @@ func (s *Server) handleCandidates(w http.ResponseWriter, r *http.Request) {
 	grouped := slskd.GroupResponses(all)
 	scored := slskd.ScoreCandidates(grouped, artist, album, expectedTracks,
 		slskd.ScoreWeights{
-			Completeness: s.cfg.Scoring.WeightCompleteness,
-			Dirname:      s.cfg.Scoring.WeightDirname,
-			Format:       s.cfg.Scoring.WeightFormat,
-			Source:       s.cfg.Scoring.WeightSource,
+			Completeness: s.now().cfg.Scoring.WeightCompleteness,
+			Dirname:      s.now().cfg.Scoring.WeightDirname,
+			Format:       s.now().cfg.Scoring.WeightFormat,
+			Source:       s.now().cfg.Scoring.WeightSource,
 		},
-		s.cfg.Scoring.AcceptThreshold, s.cfg.Scoring.RejectThreshold)
+		s.now().cfg.Scoring.AcceptThreshold, s.now().cfg.Scoring.RejectThreshold)
 
 	// Remember this list so "cancel & choose another" can re-open it without a
 	// re-search for as long as the download (or its TTL) lives.
@@ -667,7 +670,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	// Layer 1 dedup: block if already downloading from this source.
-	inFlight, err := s.guard.Check(ctx, username, dir)
+	inFlight, err := s.now().guard.Check(ctx, username, dir)
 	if err != nil {
 		s.render(w, "error.html", map[string]string{"Error": err.Error()})
 		return
@@ -679,12 +682,14 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Re-run the ladder to find the files for this (username, dir). Phase 1
-	// keeps this simple: search again and enqueue the matching folder.
-	files, err := s.findFilesFor(ctx, username, dir, artist, album)
-	if err != nil {
-		s.render(w, "error.html", map[string]string{"Error": err.Error()})
-		return
+	// Queue what the page showed. Search again only when that list is gone: a
+	// second search often misses a peer the first one found.
+	files := s.shownFiles(username, dir, artist, album)
+	if len(files) == 0 {
+		if files, err = s.findFilesFor(ctx, username, dir, artist, album); err != nil {
+			s.render(w, "error.html", map[string]string{"Error": err.Error()})
+			return
+		}
 	}
 	if len(files) == 0 {
 		s.render(w, "error.html", map[string]string{
@@ -697,34 +702,72 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	for i, f := range files {
 		reqs[i] = slskd.EnqueueRequest{Filename: f.Filename, Size: f.Size}
 	}
-	if _, err := s.client.Enqueue(ctx, username, reqs); err != nil {
+	refused, err := s.enqueue(ctx, username, dir, reqs)
+	if err != nil {
 		s.render(w, "error.html", map[string]string{"Error": err.Error()})
 		return
 	}
-	// Mark before redirecting: the watcher consults this to separate dig's
-	// transfers from anything else sharing the slskd account.
-	if err := s.cache.MarkOwn(username, slskd.AlbumDirFromRemote(dir)); err != nil {
-		log.Printf("mark own %s/%s: %v", username, dir, err)
+	if len(refused) < len(reqs) {
+		// Remember the search this came from so a later cancel can re-open its
+		// candidate list instead of re-searching.
+		tracks, _ := strconv.Atoi(r.FormValue("tracks"))
+		s.saveDownloadContext(username, dir, artist, album, tracks)
 	}
-	// Remember the search this came from so a later cancel can re-open its
-	// candidate list instead of re-searching.
-	tracks, _ := strconv.Atoi(r.FormValue("tracks"))
-	s.saveDownloadContext(username, dir, artist, album, tracks)
-	http.Redirect(w, r, "/transfers", http.StatusSeeOther)
+	s.finishEnqueue(w, r, username, len(reqs), refused)
+}
+
+// enqueue asks the peer for files, marks the folder as dig's own unless every
+// file was refused, and returns the refusals.
+func (s *Server) enqueue(ctx context.Context, username, dir string, reqs []slskd.EnqueueRequest) (refused []string, err error) {
+	out, err := s.now().client.Enqueue(ctx, username, reqs)
+	if err != nil {
+		return nil, err
+	}
+	// The watcher consults the mark to separate dig's transfers from anything
+	// else sharing the slskd account.
+	if s.cache != nil && len(out.Failed) < len(reqs) {
+		if err := s.cache.MarkOwn(username, slskd.AlbumDirFromRemote(dir)); err != nil {
+			log.Printf("mark own %s/%s: %v", username, dir, err)
+		}
+	}
+	return out.Failed, nil
+}
+
+// finishEnqueue sends the user to Transfers, or tells them what was refused.
+func (s *Server) finishEnqueue(w http.ResponseWriter, r *http.Request, username string, total int, refused []string) {
+	if len(refused) == 0 {
+		http.Redirect(w, r, "/transfers", http.StatusSeeOther)
+		return
+	}
+	msg := fmt.Sprintf("%d of %d files could not be queued from %s.", len(refused), total, username)
+	if n := total - len(refused); n > 0 {
+		msg += fmt.Sprintf(" The other %d are downloading.", n)
+	}
+	for i, f := range refused {
+		name, reason, _ := strings.Cut(f, ": ")
+		refused[i] = strings.TrimSuffix(shortFilename(name)+": "+reason, ": ")
+	}
+	s.render(w, "error.html", map[string]string{"Error": msg + " Refused: " + strings.Join(refused, "; ")})
+}
+
+// shownFiles returns the files listed on the candidate the user clicked.
+func (s *Server) shownFiles(username, dir, artist, album string) []slskd.File {
+	saved, _ := s.loadCandidates(artist, album)
+	for _, c := range saved.Candidates {
+		if c.Username == username && c.ParentDir == dir {
+			return append(append([]slskd.File(nil), c.Files...), c.Extras...)
+		}
+	}
+	return nil
 }
 
 // findFilesFor re-runs the query ladder and returns the files belonging to
 // (username, dir).
-func (s *Server) findFilesFor(ctx interface {
-	Done() <-chan struct{}
-	Err() error
-	Deadline() (time.Time, bool)
-	Value(any) any
-}, username, dir, artist, album string) ([]slskd.File, error) {
-	opts := slskd.SearchOptions{TimeoutMS: s.cfg.Slskd.SearchTimeoutMS, Grace: 5 * time.Second}
+func (s *Server) findFilesFor(ctx context.Context, username, dir, artist, album string) ([]slskd.File, error) {
+	opts := slskd.SearchOptions{TimeoutMS: s.now().cfg.Slskd.SearchTimeoutMS, Grace: 5 * time.Second}
 	ladder := slskd.BuildAlbumQueryLadder(artist, album, 0)
 	for _, q := range ladder {
-		rs, err := s.client.RunSearch(ctx, q, opts)
+		rs, err := s.now().client.RunSearch(ctx, q, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -882,7 +925,7 @@ func liveSpeed(transfers []slskd.Transfer) int64 {
 }
 
 func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request) {
-	downloads, err := s.client.GetDownloads(r.Context())
+	downloads, err := s.now().client.GetDownloads(r.Context())
 	data := transfersData{}
 	if err != nil {
 		// show the page with an error banner rather than a blank screen
@@ -896,7 +939,7 @@ func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request) {
 
 // handleTransfersAPI serves the same data as JSON for live polling.
 func (s *Server) handleTransfersAPI(w http.ResponseWriter, r *http.Request) {
-	downloads, err := s.client.GetDownloads(r.Context())
+	downloads, err := s.now().client.GetDownloads(r.Context())
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
@@ -907,13 +950,14 @@ func (s *Server) handleTransfersAPI(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(transferDirs(s.ownedDownloads(downloads)))
 }
 
-// handleTransferRetry re-enqueues a failed directory from the same peer.
-// POST: username, dir (remote album dir), artist, album
+// handleTransferRetry asks the same peer again for the files that failed.
+// slskd's own records name them, so no search is needed, and the old records
+// go only once their replacements are queued: a retry that gets nowhere leaves
+// the card as it was.
+// POST: username, dir (remote album dir)
 func (s *Server) handleTransferRetry(w http.ResponseWriter, r *http.Request) {
 	username := r.FormValue("username")
 	dir := r.FormValue("dir")
-	artist := r.FormValue("artist")
-	album := r.FormValue("album")
 	if username == "" || dir == "" {
 		http.Redirect(w, r, "/transfers", http.StatusSeeOther)
 		return
@@ -922,34 +966,45 @@ func (s *Server) handleTransferRetry(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 
-	// Clear the failed transfers for this directory first so the in-flight
-	// dedup guard doesn't block the re-download.
-	s.clearDirTransfers(ctx, username, dir)
+	downloads, err := s.now().client.GetDownloads(ctx)
+	if err != nil {
+		s.render(w, "error.html", map[string]string{"Error": "Retry failed: " + err.Error()})
+		return
+	}
+	var reqs []slskd.EnqueueRequest
+	retried := map[string]bool{}
+	for _, t := range slskd.LatestTransfersPerFile(downloads[username]) {
+		if slskd.AlbumDir(t.Filename) == dir && slskd.IsTerminal(t) && !slskd.IsSucceeded(t) {
+			reqs = append(reqs, slskd.EnqueueRequest{Filename: t.Filename, Size: t.Size})
+			retried[t.Filename] = true
+		}
+	}
+	if len(reqs) == 0 {
+		http.Redirect(w, r, "/transfers", http.StatusSeeOther)
+		return
+	}
+	refused, err := s.enqueue(ctx, username, dir, reqs)
+	if err != nil {
+		s.render(w, "error.html", map[string]string{"Error": "Retry failed: " + err.Error()})
+		return
+	}
+	for _, t := range downloads[username] {
+		if retried[t.Filename] && slskd.IsTerminal(t) && !isRefused(t.Filename, refused) {
+			_ = s.now().client.CancelTransfer(ctx, username, t.ID, true)
+		}
+	}
+	s.finishEnqueue(w, r, username, len(reqs), refused)
+}
 
-	files, err := s.findFilesFor(ctx, username, dir, artist, album)
-	if err != nil || len(files) == 0 {
-		s.render(w, "error.html", map[string]string{
-			"Error": "Retry failed — couldn't re-find the files (the peer's share may have changed): " + fmt.Sprint(err),
-		})
-		return
+// isRefused reports whether a file is among an enqueue's refusals, which read
+// "filename: reason" or just "filename".
+func isRefused(filename string, refused []string) bool {
+	for _, f := range refused {
+		if f == filename || strings.HasPrefix(f, filename+": ") {
+			return true
+		}
 	}
-	reqs := make([]slskd.EnqueueRequest, len(files))
-	for i, f := range files {
-		reqs[i] = slskd.EnqueueRequest{Filename: f.Filename, Size: f.Size}
-	}
-	if _, err := s.client.Enqueue(ctx, username, reqs); err != nil {
-		s.render(w, "error.html", map[string]string{"Error": err.Error()})
-		return
-	}
-	// Mark before redirecting: the watcher consults this to separate dig's
-	// transfers from anything else sharing the slskd account.
-	if err := s.cache.MarkOwn(username, slskd.AlbumDirFromRemote(dir)); err != nil {
-		log.Printf("mark own %s/%s: %v", username, dir, err)
-	}
-	// Remember the search this came from so a later cancel can re-open its
-	// candidate list instead of re-searching.
-	s.saveDownloadContext(username, dir, artist, album, 0)
-	http.Redirect(w, r, "/transfers", http.StatusSeeOther)
+	return false
 }
 
 // handleTransferClear removes failed transfer records for one directory.
@@ -966,13 +1021,13 @@ func (s *Server) handleTransferClear(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/transfers", http.StatusSeeOther)
 }
 
-// clearDirTransfers cancels (with remove) transfers in the given
-// user+directory. When the directory has failures, only failed records are
+// clearDirTransfers removes finished transfer records in the given
+// user+directory; anything still downloading is left alone. When the directory has failures, only failed records are
 // removed (succeeded files belong to wrtag's handoff history). When it's
 // fully completed, all records are removed — that's the "Clear" button on a
 // completed card.
 func (s *Server) clearDirTransfers(ctx context.Context, username, dir string) {
-	downloads, err := s.client.GetDownloads(ctx)
+	downloads, err := s.now().client.GetDownloads(ctx)
 	if err != nil {
 		return
 	}
@@ -990,10 +1045,10 @@ func (s *Server) clearDirTransfers(ctx context.Context, username, dir string) {
 		}
 	}
 	for _, t := range dirTransfers {
-		if hasFailures && slskd.IsSucceeded(t) {
+		if !slskd.IsTerminal(t) || hasFailures && slskd.IsSucceeded(t) {
 			continue
 		}
-		_ = s.client.CancelTransfer(ctx, username, t.ID, true)
+		_ = s.now().client.CancelTransfer(ctx, username, t.ID, true)
 	}
 }
 
@@ -1051,7 +1106,7 @@ func (s *Server) handleTransferCancel(w http.ResponseWriter, r *http.Request) {
 // active, failed, and succeeded — so the directory leaves the queue entirely.
 // Unlike clearDirTransfers it preserves nothing: cancel means abandon.
 func (s *Server) cancelDirTransfers(ctx context.Context, username, dir string) {
-	downloads, err := s.client.GetDownloads(ctx)
+	downloads, err := s.now().client.GetDownloads(ctx)
 	if err != nil {
 		return
 	}
@@ -1065,7 +1120,7 @@ func (s *Server) cancelDirTransfers(ctx context.Context, username, dir string) {
 		return
 	}
 	for _, id := range ids {
-		_ = s.client.CancelTransfer(ctx, username, id, true)
+		_ = s.now().client.CancelTransfer(ctx, username, id, true)
 	}
 	// slskd cancels asynchronously, so its soft-delete (Remove) usually misses
 	// while a record is still in progress; re-issue removal shortly after so
@@ -1084,7 +1139,7 @@ func (s *Server) removeTransfersLater(username string, ids []string) {
 	for attempt := 0; attempt < 3; attempt++ {
 		time.Sleep(5 * time.Second)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		downloads, err := s.client.GetDownloads(ctx)
+		downloads, err := s.now().client.GetDownloads(ctx)
 		if err != nil {
 			cancel()
 			continue
@@ -1098,7 +1153,7 @@ func (s *Server) removeTransfersLater(username string, ids []string) {
 				remaining++
 				continue
 			}
-			_ = s.client.CancelTransfer(ctx, username, t.ID, true)
+			_ = s.now().client.CancelTransfer(ctx, username, t.ID, true)
 		}
 		cancel()
 		if remaining == 0 {

@@ -11,6 +11,8 @@ import (
 	"github.com/Ebonhawk3829/dig/internal/notify"
 )
 
+const newAddressNeedsKey = "enter the API key again for the new slskd address"
+
 // settingsView is the editable settings model. Fields map to config keys but
 // are persisted as UI overrides in SQLite; env/YAML remain the base layer.
 // Secrets are write-only: the API key and password fields render blank and
@@ -33,73 +35,82 @@ type settingsView struct {
 	TestResults map[string]string
 }
 
-// loadOverrides applies any persisted UI overrides on top of the file/env config.
-func (s *Server) loadOverrides() settingsView {
-	v := settingsView{
-		SlskdURL:        s.cfg.Slskd.URL,
-		MBBaseURL:       s.cfg.MusicBrainz.BaseURL,
-		MBUserAgent:     s.cfg.MusicBrainz.UserAgent,
-		NotifyURL:       s.cfg.Notify.URL,
-		SearchTimeoutMS: s.cfg.Slskd.SearchTimeoutMS,
-		HasAPIKey:       s.cfg.Slskd.APIKey != "",
-		NotifyOn:        s.notify != nil,
+// currentSettings is the settings page's view of what is in use.
+func (s *Server) currentSettings() settingsView {
+	cfg := s.now().cfg
+	return settingsView{
+		SlskdURL:        cfg.Slskd.URL,
+		MBBaseURL:       cfg.MusicBrainz.BaseURL,
+		MBUserAgent:     cfg.MusicBrainz.UserAgent,
+		NotifyURL:       cfg.Notify.URL,
+		SearchTimeoutMS: cfg.Slskd.SearchTimeoutMS,
+		HasAPIKey:       cfg.Slskd.APIKey != "",
+		NotifyOn:        cfg.Notify.URL != "",
 	}
-	if s.cache == nil {
-		return v
-	}
-	var m map[string]string
-	if ok, _ := s.cache.GetSetting("overrides", &m); ok {
-		get := func(k, cur string) string {
-			if val, ok := m[k]; ok && val != "" {
-				return val
-			}
-			return cur
-		}
-		v.SlskdURL = get("slskd_url", v.SlskdURL)
-		v.MBBaseURL = get("mb_base_url", v.MBBaseURL)
-		v.MBUserAgent = get("mb_user_agent", v.MBUserAgent)
-		v.NotifyURL = get("notify_url", v.NotifyURL)
-		if val, ok := m["search_timeout_ms"]; ok && val != "" {
-			if n := atoiSafe(val); n > 0 {
-				v.SearchTimeoutMS = n
-			}
-		}
-		if val, ok := m["slskd_api_key"]; ok && val != "" {
-			v.HasAPIKey = true
-		}
-	}
-	return v
 }
 
-// effectiveConfig merges file/env config with persisted UI overrides into a
-// live config.Config. Called on settings save; the returned config is what
-// the running server uses from then on.
-func (s *Server) effectiveConfig() config.Config {
-	cfg := s.cfg
-	if s.cache == nil {
-		return cfg
+// overrides returns the settings saved from the UI.
+func (s *Server) overrides() map[string]string {
+	m := map[string]string{}
+	if s.cache != nil {
+		_, _ = s.cache.GetSetting("overrides", &m)
 	}
-	var m map[string]string
-	if ok, _ := s.cache.GetSetting("overrides", &m); !ok {
-		return cfg
-	}
-	get := func(k, cur string) string {
-		if val, ok := m[k]; ok && val != "" {
-			return val
+	return m
+}
+
+// withOverrides puts UI settings on top of the file and environment ones.
+func withOverrides(cfg config.Config, m map[string]string) config.Config {
+	for key, field := range map[string]*string{
+		"slskd_url":     &cfg.Slskd.URL,
+		"slskd_api_key": &cfg.Slskd.APIKey,
+		"mb_base_url":   &cfg.MusicBrainz.BaseURL,
+		"mb_user_agent": &cfg.MusicBrainz.UserAgent,
+	} {
+		if m[key] != "" {
+			*field = m[key]
 		}
-		return cur
 	}
-	cfg.Slskd.URL = get("slskd_url", cfg.Slskd.URL)
-	cfg.Slskd.APIKey = get("slskd_api_key", cfg.Slskd.APIKey)
-	cfg.MusicBrainz.BaseURL = get("mb_base_url", cfg.MusicBrainz.BaseURL)
-	cfg.MusicBrainz.UserAgent = get("mb_user_agent", cfg.MusicBrainz.UserAgent)
-	cfg.Notify.URL = get("notify_url", cfg.Notify.URL)
-	if val, ok := m["search_timeout_ms"]; ok && val != "" {
-		if n := atoiSafe(val); n > 0 {
-			cfg.Slskd.SearchTimeoutMS = n
-		}
+	// Saved blank means off, even when the environment sets an address.
+	if v, ok := m["notify_url"]; ok {
+		cfg.Notify.URL = v
+	}
+	if n := atoiSafe(m["search_timeout_ms"]); n > 0 {
+		cfg.Slskd.SearchTimeoutMS = n
 	}
 	return cfg
+}
+
+// submitted applies a settings form to the saved overrides. A blank field goes
+// back to the default, except the API key, which is never shown and so is kept.
+// Fields missing from the form are left as they were.
+func (s *Server) submitted(r *http.Request, m map[string]string) {
+	_ = r.FormValue("") // parse either kind of form
+	for _, key := range []string{"slskd_url", "slskd_api_key", "mb_base_url", "mb_user_agent", "notify_url", "search_timeout_ms"} {
+		if !r.Form.Has(key) {
+			continue
+		}
+		val := strings.TrimSpace(r.FormValue(key))
+		switch {
+		case val == "" && key == "slskd_api_key":
+		case val == "" && key == "notify_url" && s.base.Notify.URL != "":
+			m[key] = ""
+		case val == "":
+			delete(m, key)
+		case key == "search_timeout_ms" && atoiSafe(val) == 0:
+		default:
+			m[key] = val
+		}
+	}
+}
+
+// movesKey reports whether a form would send the saved API key to an address
+// it was not entered for.
+func (s *Server) movesKey(r *http.Request, next config.Config) bool {
+	cur := s.now().cfg.Slskd
+	addr := func(u string) string { return strings.TrimRight(u, "/") }
+	return cur.APIKey != "" && strings.TrimSpace(r.FormValue("slskd_api_key")) == "" &&
+		addr(next.Slskd.URL) != addr(cur.URL) &&
+		(next.Slskd.URL != s.base.Slskd.URL || next.Slskd.APIKey != s.base.Slskd.APIKey)
 }
 
 func atoiSafe(s string) int {
@@ -116,20 +127,15 @@ func atoiSafe(s string) int {
 	return n
 }
 
-// rebuildClients re-creates the live clients from the effective config.
+// rebuildClients puts the saved settings into use.
 func (s *Server) rebuildClients() {
-	cfg := s.effectiveConfig()
-	s.cfg = cfg
-	s.client = newSlskdClient(cfg)
-	s.guard = newGuard(s.client)
-	s.mb = newMBClient(cfg, s.cache)
-	s.notify = newNotifySender(cfg)
+	s.live.Store(newClients(withOverrides(s.base, s.overrides()), s.cache))
 }
 
 // ---- handlers ----
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
-	v := s.loadOverrides()
+	v := s.currentSettings()
 	s.render(w, "settings.html", v)
 }
 
@@ -141,28 +147,14 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	m := map[string]string{}
-	// keep existing secret overrides if the form field is blank
-	var existing map[string]string
-	if ok, _ := s.cache.GetSetting("overrides", &existing); ok {
-		for k, val := range existing {
-			m[k] = val
-		}
-	}
-
-	set := func(key, formKey string) {
-		val := strings.TrimSpace(r.FormValue(formKey))
-		if val != "" {
-			m[key] = val
-		}
-	}
-	set("slskd_url", "slskd_url")
-	set("slskd_api_key", "slskd_api_key")
-	set("mb_base_url", "mb_base_url")
-	set("mb_user_agent", "mb_user_agent")
-	set("notify_url", "notify_url")
-	if n := atoiSafe(r.FormValue("search_timeout_ms")); n > 0 {
-		m["search_timeout_ms"] = itoa(n)
+	s.saving.Lock()
+	defer s.saving.Unlock()
+	m := s.overrides()
+	s.submitted(r, m)
+	if s.movesKey(r, withOverrides(s.base, m)) {
+		w.WriteHeader(http.StatusBadRequest)
+		s.render(w, "error.html", map[string]string{"Error": newAddressNeedsKey})
+		return
 	}
 
 	if err := s.cache.SetSetting("overrides", m); err != nil {
@@ -172,48 +164,46 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 
 	s.rebuildClients()
 
-	v := s.loadOverrides()
+	v := s.currentSettings()
 	v.Saved = true
 	s.render(w, "settings.html", v)
 }
 
 // handleSettingsTest probes one dependency and returns a short status line.
-// GET /settings/test?which=slskd|musicbrainz|notify
+// POST /settings/test?which=slskd|musicbrainz|notify
 func (s *Server) handleSettingsTest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 
-	// test against the values currently in the form (POST body) if provided,
-	// else the live clients
+	// Test the values in the form without putting them into use.
 	which := r.URL.Query().Get("which")
-	if r.Method == http.MethodPost {
-		_ = r.ParseForm()
-		s.testRebuild(r)
-	}
-	defer s.rebuildClients() // restore live clients from persisted config
+	m := s.overrides()
+	s.submitted(r, m)
+	cfg := withOverrides(s.base, m)
+	c := newClients(cfg, s.cache)
 
 	var status string
 	switch which {
 	case "slskd":
-		if _, err := s.client.GetDownloads(ctx); err != nil {
+		if s.movesKey(r, cfg) {
+			status = "fail: " + newAddressNeedsKey
+		} else if _, err := c.client.GetDownloads(ctx); err != nil {
 			status = "fail: " + shortErr(err)
 		} else {
 			status = "ok"
 		}
 	case "musicbrainz":
-		if s.mb == nil {
-			status = "not configured"
-		} else if err := s.mb.Ping(ctx); err != nil {
+		if err := c.mb.Ping(ctx); err != nil {
 			status = "fail: " + shortErr(err)
 		} else {
 			status = "ok"
 		}
 	case "notify":
-		if s.notify == nil {
+		if c.notify == nil {
 			status = "not configured"
 		} else {
-			s.notify.Send(notify.Event{State: "test", Detail: "sent from dig settings"})
+			c.notify.Send(notify.Event{State: "test", Detail: "sent from dig settings"})
 			status = "sent — check your notification endpoint"
 		}
 	default:
@@ -221,31 +211,6 @@ func (s *Server) handleSettingsTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]string{"which": which, "status": status})
-}
-
-// testRebuild temporarily rebuilds clients from submitted form values so the
-// operator can test before saving.
-func (s *Server) testRebuild(r *http.Request) {
-	cfg := s.cfg
-	if v := strings.TrimSpace(r.FormValue("slskd_url")); v != "" {
-		cfg.Slskd.URL = v
-	}
-	if v := strings.TrimSpace(r.FormValue("slskd_api_key")); v != "" {
-		cfg.Slskd.APIKey = v
-	}
-	if v := strings.TrimSpace(r.FormValue("mb_base_url")); v != "" {
-		cfg.MusicBrainz.BaseURL = v
-	}
-	if v := strings.TrimSpace(r.FormValue("mb_user_agent")); v != "" {
-		cfg.MusicBrainz.UserAgent = v
-	}
-	if v := strings.TrimSpace(r.FormValue("notify_url")); v != "" {
-		cfg.Notify.URL = v
-	}
-	s.client = newSlskdClient(cfg)
-	s.guard = newGuard(s.client)
-	s.mb = newMBClient(cfg, s.cache)
-	s.notify = newNotifySender(cfg)
 }
 
 func shortErr(err error) string {

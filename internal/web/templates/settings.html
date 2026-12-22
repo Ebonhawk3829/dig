@@ -38,7 +38,7 @@
         <label for="slskd_api_key">API key</label>
         <input type="password" id="slskd_api_key" name="slskd_api_key" value="" class="writeonly"
                placeholder="{{if .HasAPIKey}}•••••••• (unchanged){{else}}required{{end}}">
-        <div class="hint">Leave blank to keep the current value.</div>
+        <div class="hint">Leave blank to keep the current value. Needed again if you change the URL.</div>
       </div>
       <div class="field">
         <label for="search_timeout_ms">Search timeout (ms, per query rung)</label>
@@ -88,7 +88,7 @@
         const fd = new FormData(form);
         // save (so the values persist), then test against saved config
         const saveResp = await fetch('/settings', { method: 'POST', body: new URLSearchParams(fd) });
-        if (!saveResp.ok) throw new Error('save failed');
+        if (!saveResp.ok) throw new Error(saveResp.status === 400 ? 'enter the API key again for the new address' : 'save failed');
         btn.textContent = 'Testing…';
         const resp = await fetch('/settings/test?which=' + which, { method: 'POST', body: fd });
         const data = await resp.json();

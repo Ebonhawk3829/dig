@@ -12,9 +12,6 @@ import (
 	"time"
 
 	"github.com/Ebonhawk3829/dig/internal/config"
-	"github.com/Ebonhawk3829/dig/internal/mb"
-	"github.com/Ebonhawk3829/dig/internal/notify"
-	"github.com/Ebonhawk3829/dig/internal/slskd"
 	"github.com/Ebonhawk3829/dig/internal/store"
 	"github.com/Ebonhawk3829/dig/internal/web"
 )
@@ -50,22 +47,7 @@ func main() {
 		}
 	}
 
-	// MusicBrainz client (nil-safe: web layer degrades gracefully)
-	mbClient := mb.New(
-		cfg.MusicBrainz.BaseURL,
-		cfg.MusicBrainz.UserAgent,
-		time.Duration(cfg.MusicBrainz.CacheTTLSearch)*time.Second,
-		time.Duration(cfg.MusicBrainz.CacheTTLDetail)*time.Second,
-		cache,
-	)
-
-	client := slskd.New(cfg.Slskd.URL, cfg.Slskd.APIKey)
-	guard := slskd.NewInFlightGuard(client)
-
-	// optional push notifications on download terminal states
-	notifier := notify.New(cfg.Notify.URL)
-
-	srv, err := web.New(cfg, client, guard, mbClient, cache, notifier)
+	srv, err := web.New(cfg, cache)
 	if err != nil {
 		log.Fatalf("web: %v", err)
 	}
