@@ -196,7 +196,7 @@ and they appear in your music library like any other album.
 
 ## For dashboards and widgets
 
-dig exposes a few read-only JSON endpoints for Homepage, OliveTin, or anything
+dig exposes a few read-only JSON endpoints for Homepage or anything
 else that speaks HTTP:
 
 | Endpoint | What it gives you |

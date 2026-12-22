@@ -9,7 +9,7 @@ import (
 )
 
 // handleStatusAPI serves a compact status summary for widgets/dashboards
-// (Homepage, OliveTin, ntfy-adjacent tooling, etc.):
+// (Homepage, ntfy-adjacent tooling, etc.):
 //
 //	{"status":"ok","downloads":{"active":1,"completed_today":2,"speed_bps":5237796},
 //	 "slskd":"ok","musicbrainz":"ok"}
